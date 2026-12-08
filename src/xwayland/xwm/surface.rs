@@ -1,5 +1,8 @@
 use crate::{
-    backend::{input::KeyState, renderer::utils::RendererSurfaceStateUserData},
+    backend::{
+        input::{InputTime, KeyState},
+        renderer::utils::RendererSurfaceStateUserData,
+    },
     input::{
         Seat, SeatHandler,
         keyboard::{KeyboardTarget, KeysymHandle, ModifiersState},
@@ -8,6 +11,7 @@ use crate::{
             GesturePinchEndEvent, GesturePinchUpdateEvent, GestureSwipeBeginEvent, GestureSwipeEndEvent,
             GestureSwipeUpdateEvent, MotionEvent, PointerTarget, RelativeMotionEvent,
         },
+        tablet::{TabletSeatHandler, tool::TabletToolTarget},
         touch::{FrameMarker, TouchTarget},
     },
     utils::{
@@ -16,8 +20,10 @@ use crate::{
     },
     wayland::{
         compositor::{self, CompositorHandler, RectangleKind, RegionAttributes, SurfaceAttributes},
+        pointer_constraints::PointerConstraintsHandler,
         seat::{WaylandFocus, keyboard::enter_internal},
     },
+    xwayland::xwm::MwmHints,
 };
 #[cfg(feature = "desktop")]
 use crate::{
@@ -25,8 +31,8 @@ use crate::{
     utils::Point,
 };
 
-use atomic_float::AtomicF64;
 use encoding_rs::WINDOWS_1252;
+use portable_atomic::AtomicF64;
 use std::{
     borrow::Cow,
     collections::HashSet,
@@ -91,17 +97,6 @@ pub enum PingError {
     /// Error on the underlying X11 Connection
     #[error(transparent)]
     Connection(#[from] ConnectionError),
-}
-
-const MWM_HINTS_FLAGS_FIELD: usize = 0;
-const MWM_HINTS_DECORATIONS_FIELD: usize = 2;
-const MWM_HINTS_DECORATIONS: u32 = 1 << 1;
-
-// Clients control the length of the _MOTIF_WM_HINTS array, so index defensively:
-// a short or empty array must not panic and poison the surface state lock.
-fn motif_decorations(hints: &[u32]) -> Option<u32> {
-    let flags = hints.get(MWM_HINTS_FLAGS_FIELD).copied().unwrap_or(0);
-    (flags & MWM_HINTS_DECORATIONS != 0).then(|| hints.get(MWM_HINTS_DECORATIONS_FIELD).copied().unwrap_or(0))
 }
 
 const DEFAULT_SYNC_REQUEST_TIMEOUT: Duration = Duration::from_secs(1);
@@ -182,7 +177,7 @@ pub(crate) struct SharedSurfaceState {
     normal_hints: Option<WmSizeHints>,
     transient_for: Option<X11Window>,
     pub(super) net_state: HashSet<Atom>,
-    motif_hints: Vec<u32>,
+    motif_hints: MwmHints,
     window_type: Vec<Atom>,
     pub(crate) opacity: Option<u32>,
     opaque_region: Option<RegionAttributes>,
@@ -316,6 +311,9 @@ pub enum WmWindowProperty {
     SteamInputFocus,
     ExternalOverlay,
     FrameExtents,
+    /// An unrecognized atom changed; forwarded so the compositor can react to
+    /// compositor/application-specific properties.
+    Other(Atom),
 }
 
 /// https://x.org/releases/X11R7.6/doc/xorg-docs/specs/ICCCM/icccm.html#input_focus
@@ -401,7 +399,7 @@ impl X11Surface {
                 normal_hints: None,
                 transient_for: None,
                 net_state: HashSet::new(),
-                motif_hints: vec![0; 5],
+                motif_hints: MwmHints::default(),
                 window_type: Vec::new(),
                 opacity: None,
                 opaque_region: None,
@@ -974,7 +972,7 @@ impl X11Surface {
     /// Note that XWayland will only set this if it was unable to bind the
     /// [xwayland shell](crate::wayland::xwayland_shell) protocol on the wayland
     /// side.
-    #[deprecated = "Since XWayland 23.1, the recommended approach is to use [wl_surface_serial] and the [xwayland shell](crate::wayland::xwayland_shell) protocol on the wayland side to match X11 windows."]
+    #[deprecated = "Since XWayland 23.1, the recommended approach is to use [wl_surface_serial](X11Surface::wl_surface_serial) and the [xwayland shell](crate::wayland::xwayland_shell) protocol on the wayland side to match X11 windows."]
     pub fn wl_surface_id(&self) -> Option<u32> {
         self.state.lock().unwrap().wl_surface_id
     }
@@ -1411,7 +1409,18 @@ impl X11Surface {
 
     /// Returns true if the window is client-side decorated
     pub fn is_decorated(&self) -> bool {
-        self.motif_decorations() == Some(0)
+        let state = self.state.lock().unwrap();
+        state
+            .motif_hints
+            .decorations
+            .as_ref()
+            .is_some_and(|decorations| decorations.is_empty())
+    }
+
+    /// Returns the Motif WM hints set on the window.
+    pub fn motif_hints(&self) -> MwmHints {
+        let state = self.state.lock().unwrap();
+        state.motif_hints.clone()
     }
 
     /// The decorations field of `_MOTIF_WM_HINTS`, if the client set one.
@@ -1420,7 +1429,11 @@ impl X11Surface {
     /// 2 border, 4 resize handles, 8 title, 16 menu, 32 minimize, 64 maximize.
     /// Wine asks for a border alone on a captionless window, for example.
     pub fn motif_decorations(&self) -> Option<u32> {
-        motif_decorations(&self.state.lock().unwrap().motif_hints)
+        let state = self.state.lock().unwrap();
+        state
+            .motif_hints
+            .decorations
+            .map(|decorations| decorations.bits())
     }
 
     /// Sets the window as maximized or not.
@@ -1767,12 +1780,12 @@ impl X11Surface {
         };
 
         // _MOTIF_WM_HINTS
-        let motif_hints: Vec<u32> = match ck_motif.reply_unchecked() {
-            Ok(Some(r)) => {
-                let v: Vec<u32> = r.value32().map(|it| it.collect()).unwrap_or_default();
-                if v.len() >= 5 { v } else { vec![] }
-            }
-            Ok(None) | Err(ConnectionError::ParseError(_)) => vec![],
+        let motif_hints = match ck_motif.reply_unchecked() {
+            Ok(Some(r)) => r
+                .value32()
+                .and_then(|it| MwmHints::parse(&it.collect::<Vec<_>>()))
+                .unwrap_or_default(),
+            Ok(None) | Err(ConnectionError::ParseError(_)) => MwmHints::default(),
             Err(err) => return Err(err),
         };
 
@@ -1803,7 +1816,9 @@ impl X11Surface {
                 r.value32().map(|values| {
                     values
                         .collect::<Vec<_>>()
-                        .chunks_exact(4)
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
                         .flat_map(|rv| {
                             let phys = Rectangle::<i32, Physical>::new(
                                 (rv[0] as i32, rv[1] as i32).into(),
@@ -1963,7 +1978,7 @@ impl X11Surface {
                 Ok(Some(WmWindowProperty::ExternalOverlay))
             }
 
-            _ => Ok(None), // unknown
+            _ => Ok(Some(WmWindowProperty::Other(atom))),
         }
     }
 
@@ -2027,12 +2042,10 @@ impl X11Surface {
             return Ok(());
         };
 
-        if hints.len() < 5 {
-            return Ok(());
+        if let Some(hints) = MwmHints::parse(&hints) {
+            let mut state = self.state.lock().unwrap();
+            state.motif_hints = hints;
         }
-
-        let mut state = self.state.lock().unwrap();
-        state.motif_hints = hints;
         Ok(())
     }
 
@@ -2613,7 +2626,7 @@ impl<D: SeatHandler + 'static> KeyboardTarget<D> for X11Surface {
         key: KeysymHandle<'_>,
         state: KeyState,
         serial: Serial,
-        time: u32,
+        time: InputTime,
     ) {
         let mut xstate = self.state.lock().unwrap();
         if let Some(surface) = xstate.wl_surface.as_ref() {
@@ -2640,7 +2653,7 @@ impl<D: SeatHandler + 'static> KeyboardTarget<D> for X11Surface {
     }
 }
 
-impl<D: SeatHandler + 'static> PointerTarget<D> for X11Surface {
+impl<D: SeatHandler + PointerConstraintsHandler + 'static> PointerTarget<D> for X11Surface {
     fn enter(&self, seat: &Seat<D>, data: &mut D, event: &MotionEvent) {
         if let Some(surface) = self.state.lock().unwrap().wl_surface.as_ref() {
             PointerTarget::enter(surface, seat, data, event);
@@ -2677,7 +2690,7 @@ impl<D: SeatHandler + 'static> PointerTarget<D> for X11Surface {
         }
     }
 
-    fn leave(&self, seat: &Seat<D>, data: &mut D, serial: Serial, time: u32) {
+    fn leave(&self, seat: &Seat<D>, data: &mut D, serial: Serial, time: InputTime) {
         if let Some(surface) = self.state.lock().unwrap().wl_surface.as_ref() {
             PointerTarget::leave(surface, seat, data, serial, time);
         }
@@ -2784,6 +2797,104 @@ impl<D: SeatHandler + CompositorHandler + 'static> TouchTarget<D> for X11Surface
     }
 }
 
+impl<D: TabletSeatHandler + CompositorHandler + 'static> TabletToolTarget<D> for X11Surface {
+    fn proximity_in(
+        &self,
+        seat: &Seat<D>,
+        data: &mut D,
+        tool_descriptor: &crate::backend::input::TabletToolDescriptor,
+        tablet: &crate::input::tablet::Tablet,
+        serial: Serial,
+    ) {
+        if let Some(surface) = self.state.lock().unwrap().wl_surface.as_ref() {
+            TabletToolTarget::proximity_in(surface, seat, data, tool_descriptor, tablet, serial);
+        }
+    }
+
+    fn proximity_out(
+        &self,
+        seat: &Seat<D>,
+        data: &mut D,
+        tool_descriptor: &crate::backend::input::TabletToolDescriptor,
+    ) {
+        if let Some(surface) = self.state.lock().unwrap().wl_surface.as_ref() {
+            TabletToolTarget::proximity_out(surface, seat, data, tool_descriptor);
+        }
+    }
+
+    fn down(
+        &self,
+        seat: &Seat<D>,
+        data: &mut D,
+        tool_descriptor: &crate::backend::input::TabletToolDescriptor,
+        event: &crate::input::tablet::tool::DownEvent,
+    ) {
+        if let Some(surface) = self.state.lock().unwrap().wl_surface.as_ref() {
+            TabletToolTarget::down(surface, seat, data, tool_descriptor, event);
+        }
+    }
+
+    fn up(
+        &self,
+        seat: &Seat<D>,
+        data: &mut D,
+        tool_descriptor: &crate::backend::input::TabletToolDescriptor,
+        event: &crate::input::tablet::tool::UpEvent,
+    ) {
+        if let Some(surface) = self.state.lock().unwrap().wl_surface.as_ref() {
+            TabletToolTarget::up(surface, seat, data, tool_descriptor, event);
+        }
+    }
+
+    fn motion(
+        &self,
+        seat: &Seat<D>,
+        data: &mut D,
+        tool_descriptor: &crate::backend::input::TabletToolDescriptor,
+        event: &crate::input::tablet::tool::MotionEvent,
+    ) {
+        if let Some(surface) = self.state.lock().unwrap().wl_surface.as_ref() {
+            TabletToolTarget::motion(surface, seat, data, tool_descriptor, event);
+        }
+    }
+
+    fn button(
+        &self,
+        seat: &Seat<D>,
+        data: &mut D,
+        tool_descriptor: &crate::backend::input::TabletToolDescriptor,
+        event: &crate::input::tablet::tool::ButtonEvent,
+    ) {
+        if let Some(surface) = self.state.lock().unwrap().wl_surface.as_ref() {
+            TabletToolTarget::button(surface, seat, data, tool_descriptor, event);
+        }
+    }
+
+    fn axis(
+        &self,
+        seat: &Seat<D>,
+        data: &mut D,
+        tool_descriptor: &crate::backend::input::TabletToolDescriptor,
+        frame: crate::input::tablet::tool::AxisFrame,
+    ) {
+        if let Some(surface) = self.state.lock().unwrap().wl_surface.as_ref() {
+            TabletToolTarget::axis(surface, seat, data, tool_descriptor, frame);
+        }
+    }
+
+    fn frame(
+        &self,
+        seat: &Seat<D>,
+        data: &mut D,
+        tool_descriptor: &crate::backend::input::TabletToolDescriptor,
+        time: InputTime,
+    ) {
+        if let Some(surface) = self.state.lock().unwrap().wl_surface.as_ref() {
+            TabletToolTarget::frame(surface, seat, data, tool_descriptor, time);
+        }
+    }
+}
+
 impl WaylandFocus for X11Surface {
     fn wl_surface(&self) -> Option<Cow<'_, WlSurface>> {
         X11Surface::wl_surface(self).map(Cow::Owned)
@@ -2810,7 +2921,9 @@ fn fetch_opaque_regions(
 
                 values
                     .collect::<Vec<_>>()
-                    .chunks_exact(4)
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
                     .flat_map(|rect_values| {
                         let phys_rect = Rectangle::<i32, Physical>::new(
                             (rect_values[0] as i32, rect_values[1] as i32).into(),
@@ -2954,7 +3067,13 @@ mod client_rect_tests {
 
 #[cfg(test)]
 mod tests {
-    use super::motif_decorations;
+    use crate::xwayland::xwm::MwmHints;
+
+    fn motif_decorations(hints: &[u32]) -> Option<u32> {
+        MwmHints::parse(hints)
+            .and_then(|hints| hints.decorations)
+            .map(|decorations| decorations.bits())
+    }
 
     #[test]
     fn motif_decorations_need_the_decorations_flag() {
@@ -2970,10 +3089,11 @@ mod tests {
             Some(0x2),
             "a border alone"
         );
+        assert_eq!(motif_decorations(&[0x2, 0]), None, "a short array is ignored");
         assert_eq!(
-            motif_decorations(&[0x2, 0]),
-            Some(0),
-            "a short array asks for none"
+            motif_decorations(&[0x22, 0, 0x2, 0, 0, 0]),
+            Some(0x2),
+            "unknown flags and extra fields are ignored"
         );
     }
 }

@@ -10,13 +10,14 @@ use wayland_server::{Resource, protocol::wl_surface::WlSurface};
 
 use crate::input::SeatHandler;
 use crate::utils::{Logical, Rectangle};
-use crate::wayland::{Dispatch2, input_method::InputMethodHandle};
+use crate::wayland::{Dispatch2, input_method::InputMethodHandle, text_input::TextInputActivation};
 
 #[derive(Default, Debug)]
 pub(crate) struct TextInput {
     instances: Vec<Instance>,
     focus: Option<WlSurface>,
     active_text_input_id: Option<ObjectId>,
+    compositor_input_method: bool,
 }
 
 impl TextInput {
@@ -124,6 +125,33 @@ impl TextInputHandle {
         });
     }
 
+    /// Have the compositor act as the input method for this seat.
+    ///
+    /// While enabled, `enter` is delivered to the focused text-input even when no real
+    /// `zwp_input_method_v2` is bound, so the compositor can `commit_string` into it (e.g. for
+    /// remote-desktop text injection). Toggling this sends `enter`/`leave` for the current
+    /// focus immediately; subsequent focus changes are handled by the keyboard focus logic.
+    pub fn set_compositor_input_method(&self, active: bool) {
+        {
+            let mut inner = self.inner.lock().unwrap();
+            if inner.compositor_input_method == active {
+                return;
+            }
+            inner.compositor_input_method = active;
+        }
+        if active {
+            self.enter();
+        } else {
+            self.leave();
+        }
+    }
+
+    /// Whether the compositor is currently acting as the input method for this seat
+    /// (see [`set_compositor_input_method`](Self::set_compositor_input_method)).
+    pub fn compositor_input_method(&self) -> bool {
+        self.inner.lock().unwrap().compositor_input_method
+    }
+
     /// The `discard_state` is used when the input-method signaled that
     /// the state should be discarded and wrong serial sent.
     pub fn done(&self, discard_state: bool) {
@@ -189,6 +217,7 @@ pub struct TextInputUserData {
 impl<D> Dispatch2<ZwpTextInputV3, D> for TextInputUserData
 where
     D: SeatHandler,
+    D: TextInputActivation,
     D: 'static,
 {
     fn request(
@@ -205,8 +234,11 @@ where
             self.handle.increment_serial(resource);
         }
 
-        // Discard requests without any active input method instance.
-        if !self.input_method_handle.has_instance() {
+        // Discard requests without any active input method instance, unless the compositor
+        // itself is acting as the input method for this seat (the text-injection escape hatch).
+        // In that case we still process enable/commit so the focused client becomes the active
+        // text input and the compositor can `commit_string` into it.
+        if !self.input_method_handle.has_instance() && !self.handle.compositor_input_method() {
             debug!("discarding text-input request without IME running");
             return;
         }
@@ -256,7 +288,9 @@ where
                 pending_state.content_type = Some((hint, purpose));
             }
             zwp_text_input_v3::Request::SetCursorRectangle { x, y, width, height } => {
-                pending_state.cursor_rectangle = Some(Rectangle::new((x, y).into(), (width, height).into()));
+                // A caret can be a line, but a fully empty rectangle has no cursor area.
+                pending_state.cursor_rectangle = (width >= 0 && height >= 0 && (width > 0 || height > 0))
+                    .then(|| Rectangle::new((x, y).into(), (width, height).into()));
             }
             zwp_text_input_v3::Request::Commit => {
                 let mut new_state = mem::take(pending_state);
@@ -274,12 +308,14 @@ where
                         // Drop the guard before calling to other subsystem.
                         drop(guard);
                         self.input_method_handle.activate_input_method(state, &focus);
+                        state.activated(new_state.content_type);
                     }
                     Some(false) => {
                         *active_text_input_id = None;
                         // Drop the guard before calling to other subsystem.
                         drop(guard);
                         self.input_method_handle.deactivate_input_method(state);
+                        state.deactivated();
                         return;
                     }
                     None => {
@@ -349,6 +385,7 @@ where
 
         if deactivate_im {
             self.input_method_handle.deactivate_input_method(state);
+            state.deactivated();
         }
     }
 }

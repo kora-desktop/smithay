@@ -5,7 +5,10 @@
 //!
 //! use reis::{calloop::EisListenerSource, eis};
 //! use smithay::{
-//!     backend::libei::{EiInput, EiInputEvent},
+//!     backend::{
+//!         input::InputEvent,
+//!         libei::{EiInput, EiInputEvent, SpecialEvent},
+//!     },
 //!     input::keyboard::XkbConfig,
 //! };
 //!
@@ -20,10 +23,12 @@
 //!                 let seat = connection.add_seat("default");
 //!                 let _ = seat.add_keyboard("virtual keyboard", XkbConfig::default());
 //!                 seat.add_pointer("virtual pointer");
-//!                 seat.add_pointer_absolute("virtual absolute pointer");
-//!                 seat.add_touch("virtual touch");
+//!                 seat.add_pointer_absolute("virtual absolute pointer", &[]);
+//!                 seat.add_touch("virtual touch", &[]);
 //!             }
 //!             EiInputEvent::Disconnected => {}
+//!             EiInputEvent::Event(InputEvent::Special(SpecialEvent::TextKeysym { .. })) => {}
+//!             EiInputEvent::Event(InputEvent::Special(SpecialEvent::TextUtf8 { .. })) => {}
 //!             EiInputEvent::Event(event) => {
 //!                 // Pass input event to compositor's input event handling logic
 //!                 // ...
@@ -50,9 +55,9 @@ use std::{
 use crate::backend::input::InputEvent;
 
 mod input;
-pub use input::ScrollEvent;
+pub use input::{ScrollEvent, SpecialEvent};
 mod seat;
-pub use seat::EiInputSeat;
+pub use seat::{EiInputSeat, EiRegion};
 
 /// An [`EventSource`] for receiving input from an EI sender context and
 /// converting to [`InputEvent`]s.
@@ -114,7 +119,8 @@ impl EiInputConnection {
                 | DeviceCapability::Keyboard
                 | DeviceCapability::Touch
                 | DeviceCapability::Scroll
-                | DeviceCapability::Button,
+                | DeviceCapability::Button
+                | DeviceCapability::Text,
         );
         let seat = EiInputSeat::new(self, seat, self.0.event_sender.clone());
         self.0.seats.lock().unwrap().push(seat.clone());
@@ -129,6 +135,11 @@ impl EiInputConnection {
     /// Returns the underlying `eis` connection.
     pub fn eis_connection(&self) -> &eis::Connection {
         self.0.connection.connection()
+    }
+
+    /// Returns the name the client sent during the EI handshake, if any.
+    pub fn name(&self) -> Option<&str> {
+        self.0.connection.name()
     }
 }
 
@@ -210,6 +221,7 @@ impl EventSource for EiInput {
                     }
                 }
                 Err(err) => {
+                    cb(EiInputEvent::Disconnected, connection);
                     tracing::error!("Libei client error: {}", err);
                     return Ok(PostAction::Remove);
                 }
@@ -261,16 +273,24 @@ fn convert_request(request: EisRequest) -> Option<InputEvent<EiInput>> {
         EisRequest::ScrollDiscrete(event) => Some(InputEvent::PointerAxis {
             event: ScrollEvent::Discrete(event),
         }),
+        EisRequest::TextKeysym(event) => Some(InputEvent::Special(SpecialEvent::TextKeysym(event))),
+        EisRequest::TextUtf8(event) => Some(InputEvent::Special(SpecialEvent::TextUtf8(event))),
         EisRequest::TouchDown(event) => Some(InputEvent::TouchDown { event }),
         EisRequest::TouchUp(event) => Some(InputEvent::TouchUp { event }),
         EisRequest::TouchMotion(event) => Some(InputEvent::TouchMotion { event }),
         EisRequest::TouchCancel(event) => Some(InputEvent::TouchCancel { event }),
         EisRequest::DeviceClosed(event) => Some(InputEvent::DeviceRemoved { device: event.device }),
-        EisRequest::Frame(_) => None,
-        // TODO: handle `TextKeysym`/`TextUtf8` once `add_text()` support is added.
-        EisRequest::TextKeysym(_)
-        | EisRequest::TextUtf8(_)
-        | EisRequest::Disconnect
+        // `ei_device.frame` is not touch-specific: it commits whatever the client has sent
+        // for that device. The capability check is sufficient here because reis only emits
+        // a frame for a device that had pending events of its own, and every device we
+        // create has a single capability. So a frame on a touch-capable device
+        // necessarily contains touch events. This would need revisiting if a device ever
+        // advertised `Touch` alongside another capability.
+        EisRequest::Frame(event) => event
+            .device
+            .has_capability(reis::request::DeviceCapability::Touch)
+            .then_some(InputEvent::TouchFrame { event }),
+        EisRequest::Disconnect
         | EisRequest::Bind(_)
         | EisRequest::RequestDevice(_)
         | EisRequest::Ready(_)

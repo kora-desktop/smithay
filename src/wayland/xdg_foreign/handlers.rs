@@ -124,7 +124,7 @@ where
 
 /// Revokes an export, when its xdg_exported or its surface is destroyed: the child it parents
 /// loses that parent, and every import of the handle is told, as the protocol asks.
-fn revoke_export<D>(state: &mut D, handle: &XdgForeignHandle)
+pub(super) fn revoke_export<D>(state: &mut D, handle: &XdgForeignHandle)
 where
     D: XdgForeignHandler + XdgShellHandler,
 {
@@ -345,7 +345,7 @@ where
     invalidate_relationship_for(state, handle, None);
 }
 
-fn invalidate_relationship_for<D>(
+pub(super) fn invalidate_relationship_for<D>(
     state: &mut D,
     handle: &XdgForeignHandle,
     invalidate_for: Option<&ZxdgImportedV2>,

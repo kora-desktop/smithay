@@ -10,8 +10,8 @@ use std::{
     },
 };
 
-use atomic_float::AtomicF64;
 use calloop::LoopHandle;
+use portable_atomic::AtomicF64;
 use rustix::fs::OFlags;
 use smallvec::SmallVec;
 use tracing::{debug, trace, warn};
@@ -33,6 +33,7 @@ use x11rb::{
 };
 
 use crate::{
+    backend::input::InputTime,
     input::{
         Seat, SeatHandler,
         dnd::{DnDGrab, DndAction, DndFocus, DndGrabHandler, OfferData, Source, SourceMetadata},
@@ -319,7 +320,7 @@ impl XWmDnd {
                     .then(|| offer.source.metadata())
                     .flatten()
                     .and_then(|meta| meta.mime_types.into_iter().next());
-                offer.source.target(accepted.as_deref());
+                offer.source.accepted(accepted);
 
                 if !offer_state.dropped {
                     let old_action = offer_state.preferred_action;
@@ -1075,7 +1076,7 @@ impl<D: XwmHandler + SeatHandler> DndFocus<D> for X11Surface {
                 source: offer.source.clone(),
             });
 
-            DndFocus::motion(self, data, Some(&mut offer), seat, location, 0);
+            DndFocus::motion(self, data, Some(&mut offer), seat, location, InputTime::now());
             Some(offer)
         }
     }
@@ -1086,7 +1087,7 @@ impl<D: XwmHandler + SeatHandler> DndFocus<D> for X11Surface {
         offer: Option<&mut XwmOfferData<S>>,
         _seat: &Seat<D>,
         location: Point<f64, Logical>,
-        _time: u32,
+        _time: InputTime,
     ) {
         let Some(offer) = offer else { return };
         let mut state = offer.state.lock().unwrap();
@@ -1215,7 +1216,7 @@ impl<D: XwmHandler + SeatHandler> DndFocus<D> for X11Surface {
 impl<S: Source> OfferData for XwmOfferData<S> {
     fn disable(&self) {
         self.state.lock().unwrap().active = false;
-        self.source.target(None);
+        self.source.accepted(None);
     }
 
     fn drop(&self) {
