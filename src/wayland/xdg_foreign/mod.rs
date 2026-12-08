@@ -39,10 +39,17 @@ use wayland_protocols::xdg::foreign::zv2::server::{
     zxdg_exporter_v2::ZxdgExporterV2, zxdg_imported_v2::ZxdgImportedV2, zxdg_importer_v2::ZxdgImporterV2,
 };
 use wayland_server::{
-    Client, DisplayHandle, GlobalDispatch, backend::GlobalId, protocol::wl_surface::WlSurface,
+    Client, DisplayHandle, GlobalDispatch, Resource, backend::GlobalId, protocol::wl_surface::WlSurface,
 };
 
-use crate::{utils::HookId, wayland::GlobalData};
+use crate::{
+    utils::HookId,
+    wayland::{
+        GlobalData, compositor,
+        shell::xdg::{ToplevelSurface, XdgShellHandler},
+        xdg_foreign::handlers::revoke_export,
+    },
+};
 
 mod handlers;
 
@@ -78,15 +85,30 @@ pub enum ForeignToplevel {
 /// It may be shared with any client, which then can use it to import the surface by calling xdg_importer.import_toplevel.
 /// A handle may be used to import the surface multiple times.
 #[derive(Debug, Clone, Hash, PartialEq, Eq)]
-struct XdgForeignHandle(String);
+pub struct XdgForeignHandle(String);
 
 impl XdgForeignHandle {
     fn new() -> Self {
         Self(Alphanumeric.sample_string(&mut rand::rng(), 32))
     }
 
-    fn as_str(&self) -> &str {
+    /// Returns the string representation of the handle.
+    pub fn as_str(&self) -> &str {
         &self.0
+    }
+
+    /// Destroys a compositor-side toplevel export: the child it parents loses that parent,
+    /// and every import of the handle is told.
+    pub fn unexport<D>(self, data: &mut D)
+    where
+        D: XdgForeignHandler + XdgShellHandler,
+    {
+        if let Some(exported) = data.xdg_foreign_state().exported.get(&self)
+            && exported.exported_surface.is_alive()
+        {
+            compositor::remove_destruction_hook(&exported.exported_surface, &exported.destruction_hook);
+        }
+        revoke_export(data, &self);
     }
 }
 
@@ -155,6 +177,37 @@ impl XdgForeignState {
     /// Returns the xdg_importer global.
     pub fn importer_global(&self) -> GlobalId {
         self.importer.clone()
+    }
+
+    /// Creates a compositor-side toplevel export.
+    ///
+    /// Exports `toplevel`.  The compositor can use the returned `XdgForeignHandle` to send the
+    /// handle string to another client, allowing it to import `toplevel`.
+    ///
+    /// The returned handle will be automatically destroyed when `toplevel`'s underlying surface is
+    /// destroyed, but can also be destroyed using [`XdgForeignHandle::unexport`].
+    pub fn export_toplevel<D>(&mut self, toplevel: &ToplevelSurface) -> XdgForeignHandle
+    where
+        D: XdgForeignHandler + XdgShellHandler,
+    {
+        let handle = XdgForeignHandle::new();
+        let revoked = handle.clone();
+        let destruction_hook =
+            compositor::add_destruction_hook::<D, _>(toplevel.wl_surface(), move |data, _| {
+                revoke_export(data, &revoked);
+            });
+        self.exported.insert(
+            handle.clone(),
+            ExportedState {
+                exported_surface: toplevel.wl_surface().clone(),
+                requested_child: None,
+                imported_by: HashSet::new(),
+                destruction_hook,
+                by_compositor: false,
+            },
+        );
+
+        handle
     }
 }
 

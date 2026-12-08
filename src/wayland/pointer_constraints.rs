@@ -6,7 +6,7 @@ use std::{
     collections::{HashMap, hash_map},
     ops,
     sync::{
-        Mutex,
+        Mutex, Weak,
         atomic::{AtomicBool, Ordering},
     },
 };
@@ -23,24 +23,42 @@ use wayland_server::{
 
 use super::compositor::{self, RegionAttributes};
 use crate::{
-    input::{SeatHandler, pointer::PointerHandle},
+    input::{
+        SeatHandler,
+        pointer::{PointerHandle, PointerRc},
+    },
     utils::{Logical, Point},
     wayland::{Dispatch2, GlobalData, GlobalDispatch2, seat::PointerUserData},
 };
 
 const VERSION: u32 = 1;
 
+/// Reason for Constraint remove
+#[derive(Debug)]
+pub enum ConstraintRemove {
+    /// Client call destroy
+    Destroyed(PointerConstraint),
+    /// Compositor pointer leave surface
+    PointerLeave(Option<RegionAttributes>),
+}
+
 /// Handler for pointer constraints
 pub trait PointerConstraintsHandler: SeatHandler {
     /// Pointer lock or confinement constraint created for `pointer` on `surface`
     ///
     /// Use [`with_pointer_constraint`] to access the constraint.
-    fn new_constraint(&mut self, surface: &WlSurface, pointer: &PointerHandle<Self>);
+    fn new_constraint(&mut self, _surface: &WlSurface, _pointer: &PointerHandle<Self>) {}
 
-    /// Constraint removed for `pointer` on `surface`
+    /// Pointer constraint removed for `pointer` on `surface`
     ///
     /// Use [`with_pointer_constraint`] to access the constraint.
-    fn remove_constraint(&mut self, surface: &WlSurface, pointer: &PointerHandle<Self>);
+    fn remove_constraint(
+        &mut self,
+        _surface: &WlSurface,
+        _pointer: &PointerHandle<Self>,
+        _constraint_remove: ConstraintRemove,
+    ) {
+    }
 
     /// The client holding a LockedPointer has committed a cursor position hint.
     ///
@@ -49,10 +67,11 @@ pub trait PointerConstraintsHandler: SeatHandler {
     /// Use [`with_pointer_constraint`] to access the constraint and check if it is active.
     fn cursor_position_hint(
         &mut self,
-        surface: &WlSurface,
-        pointer: &PointerHandle<Self>,
-        location: Point<f64, Logical>,
-    );
+        _surface: &WlSurface,
+        _pointer: &PointerHandle<Self>,
+        _location: Point<f64, Logical>,
+    ) {
+    }
 }
 
 /// Constraint confining pointer to a region of the surface
@@ -121,7 +140,7 @@ impl<D: SeatHandler + 'static> ops::Deref for PointerConstraintRef<'_, D> {
     }
 }
 
-impl<D: SeatHandler + 'static> PointerConstraintRef<'_, D> {
+impl<D: SeatHandler + PointerConstraintsHandler + 'static> PointerConstraintRef<'_, D> {
     /// Send `locked`/`unlocked`
     ///
     /// This is not sent automatically since compositors may have different
@@ -247,7 +266,7 @@ impl PointerConstraintsState {
 #[derive(Debug)]
 pub struct PointerConstraintUserData<D: SeatHandler> {
     surface: WlSurface,
-    pointer: Option<PointerHandle<D>>,
+    arc: Weak<PointerRc<D>>,
 }
 
 struct PointerConstraintData<D: SeatHandler + 'static> {
@@ -356,15 +375,15 @@ fn remove_constraint<D: SeatHandler + PointerConstraintsHandler + 'static>(
 ) {
     let is_removed = with_constraint_data::<D, _, _>(surface, |data| {
         if let Some(data) = data {
-            if let Some(_constraint) = data.constraints.remove(pointer) {
-                return true;
+            if let Some(constraint) = data.constraints.remove(pointer) {
+                return Some(constraint);
             }
         }
-        false
+        None
     });
 
-    if is_removed {
-        state.remove_constraint(surface, pointer);
+    if let Some(constraint) = is_removed {
+        state.remove_constraint(surface, pointer, ConstraintRemove::Destroyed(constraint));
     }
 }
 
@@ -394,15 +413,16 @@ where
                 lifetime,
             } => {
                 let region = region.as_ref().map(compositor::get_region_attributes);
-                let pointer = pointer.data::<PointerUserData<D>>().unwrap().handle.clone();
+                let arc = pointer.data::<PointerUserData<D>>().unwrap().arc.clone();
                 let handle = data_init.init(
                     id,
                     PointerConstraintUserData {
                         surface: surface.clone(),
-                        pointer: pointer.clone(),
+                        arc: arc.clone(),
                     },
                 );
-                if let Some(pointer) = pointer {
+                if let Some(arc) = arc.upgrade() {
+                    let pointer = PointerHandle { arc };
                     add_constraint(
                         pointer_constraints,
                         &surface,
@@ -428,15 +448,16 @@ where
                 lifetime,
             } => {
                 let region = region.as_ref().map(compositor::get_region_attributes);
-                let pointer = pointer.data::<PointerUserData<D>>().unwrap().handle.clone();
+                let arc = pointer.data::<PointerUserData<D>>().unwrap().arc.clone();
                 let handle = data_init.init(
                     id,
                     PointerConstraintUserData {
                         surface: surface.clone(),
-                        pointer: pointer.clone(),
+                        arc: arc.clone(),
                     },
                 );
-                if let Some(pointer) = pointer {
+                if let Some(arc) = arc.upgrade() {
+                    let pointer = PointerHandle { arc };
                     add_constraint(
                         pointer_constraints,
                         &surface,
@@ -476,7 +497,8 @@ where
 
 impl<D> Dispatch2<ZwpConfinedPointerV1, D> for PointerConstraintUserData<D>
 where
-    D: SeatHandler + PointerConstraintsHandler,
+    D: SeatHandler,
+    D: PointerConstraintsHandler,
     D: 'static,
 {
     fn request(
@@ -488,7 +510,7 @@ where
         _dh: &DisplayHandle,
         _data_init: &mut wayland_server::DataInit<'_, D>,
     ) {
-        let Some(pointer) = &self.pointer else {
+        let Some(pointer) = &self.arc.upgrade().map(|arc| PointerHandle { arc }) else {
             return;
         };
 
@@ -513,7 +535,7 @@ where
         _client: wayland_server::backend::ClientId,
         _resource: &ZwpConfinedPointerV1,
     ) {
-        let Some(pointer) = &self.pointer else {
+        let Some(pointer) = &self.arc.upgrade().map(|arc| PointerHandle { arc }) else {
             return;
         };
 
@@ -523,7 +545,8 @@ where
 
 impl<D> Dispatch2<ZwpLockedPointerV1, D> for PointerConstraintUserData<D>
 where
-    D: SeatHandler + PointerConstraintsHandler,
+    D: SeatHandler,
+    D: PointerConstraintsHandler,
     D: 'static,
 {
     fn request(
@@ -535,7 +558,7 @@ where
         _dh: &DisplayHandle,
         _data_init: &mut wayland_server::DataInit<'_, D>,
     ) {
-        let Some(pointer) = &self.pointer else {
+        let Some(pointer) = &self.arc.upgrade().map(|arc| PointerHandle { arc }) else {
             return;
         };
 
@@ -565,7 +588,7 @@ where
         _client: wayland_server::backend::ClientId,
         _resource: &ZwpLockedPointerV1,
     ) {
-        let Some(pointer) = &self.pointer else {
+        let Some(pointer) = &self.arc.upgrade().map(|arc| PointerHandle { arc }) else {
             return;
         };
 

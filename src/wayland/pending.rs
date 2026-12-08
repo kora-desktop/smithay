@@ -6,7 +6,7 @@
 //! until it knows. The protocol hands each request to its handler as a [`Pending`] one,
 //! which the compositor carries out at once, keeps to carry out or refuse later, or refuses:
 //!
-//! - virtual keyboard: [`SeatHandler::virtual_keyboard_request`](crate::input::SeatHandler::virtual_keyboard_request);
+//! - virtual keyboard: [`VirtualKeyboardHandler::virtual_keyboard_request`](crate::wayland::virtual_keyboard::VirtualKeyboardHandler::virtual_keyboard_request);
 //! - ext and wlr data control:
 //!   [`SelectionHandler::data_control_request`](crate::wayland::selection::SelectionHandler::data_control_request).
 //!

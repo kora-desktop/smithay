@@ -8,12 +8,13 @@ use tracing::{info_span, instrument};
 #[cfg(feature = "wayland_frontend")]
 use wayland_server::Weak;
 
-use crate::backend::input::TouchSlot;
+use crate::backend::input::{InputTime, TouchSlot};
+use crate::input::{Grab, GrabOp};
 use crate::utils::{IsAlive, Logical, Point, Serial};
 
 pub use grab::{DefaultGrab, GrabStartData, TouchDownGrab, TouchGrab};
 
-use super::{GrabStatus, Seat, SeatHandler};
+use super::{Seat, SeatHandler};
 
 mod grab;
 
@@ -41,16 +42,31 @@ pub struct FrameMarker(usize);
 /// When sending events using this handle, they will be intercepted by a touch
 /// grab if any is active. See the [`TouchGrab`] trait for details.
 pub struct TouchHandle<D: SeatHandler> {
-    pub(crate) inner: Arc<Mutex<TouchInternal<D>>>,
+    pub(crate) arc: Arc<TouchRc<D>>,
+}
+
+pub(crate) struct TouchRc<D: SeatHandler> {
+    pub(crate) inner: Mutex<TouchInternal<D>>,
+    // NOTE: If both grab and internal mutex are held, grab should be acquired first.
+    // And internal mutex should not be held over a callback.
+    grab: Mutex<Option<Grab<dyn TouchGrab<D>>>>,
     #[cfg(feature = "wayland_frontend")]
-    pub(crate) known_instances: Arc<Mutex<Vec<Weak<wayland_server::protocol::wl_touch::WlTouch>>>>,
+    pub(crate) known_instances: Mutex<Vec<Weak<wayland_server::protocol::wl_touch::WlTouch>>>,
+    #[cfg(feature = "wayland_frontend")]
+    pub(crate) last_down: Mutex<HashMap<TouchSlot, Serial>>,
+    // Unlike last_down, this is kept after the touch point goes up.
+    #[cfg(feature = "wayland_frontend")]
+    pub(crate) latest_down: Mutex<Option<Serial>>,
     pub(crate) span: tracing::Span,
 }
 
 #[cfg(not(feature = "wayland_frontend"))]
 impl<D: SeatHandler> fmt::Debug for TouchHandle<D> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("TouchHandle").field("inner", &self.inner).finish()
+        f.debug_struct("TouchHandle")
+            .field("inner", &self.arc.inner)
+            .field("grab", &self.arc.grab)
+            .finish()
     }
 }
 
@@ -58,8 +74,11 @@ impl<D: SeatHandler> fmt::Debug for TouchHandle<D> {
 impl<D: SeatHandler> fmt::Debug for TouchHandle<D> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("TouchHandle")
-            .field("inner", &self.inner)
-            .field("known_instances", &self.known_instances)
+            .field("inner", &self.arc.inner)
+            .field("grab", &self.arc.grab)
+            .field("known_instances", &self.arc.known_instances)
+            .field("last_down", &self.arc.last_down)
+            .field("latest_down", &self.arc.latest_down)
             .finish()
     }
 }
@@ -68,10 +87,7 @@ impl<D: SeatHandler> Clone for TouchHandle<D> {
     #[inline]
     fn clone(&self) -> Self {
         Self {
-            inner: self.inner.clone(),
-            #[cfg(feature = "wayland_frontend")]
-            known_instances: self.known_instances.clone(),
-            span: self.span.clone(),
+            arc: self.arc.clone(),
         }
     }
 }
@@ -79,24 +95,23 @@ impl<D: SeatHandler> Clone for TouchHandle<D> {
 impl<D: SeatHandler> std::hash::Hash for TouchHandle<D> {
     #[inline]
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        Arc::as_ptr(&self.inner).hash(state)
+        Arc::as_ptr(&self.arc).hash(state)
     }
 }
 
 impl<D: SeatHandler> std::cmp::PartialEq for TouchHandle<D> {
     #[inline]
     fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.inner, &other.inner)
+        Arc::ptr_eq(&self.arc, &other.arc)
     }
 }
 
 impl<D: SeatHandler> std::cmp::Eq for TouchHandle<D> {}
 
 pub(crate) struct TouchInternal<D: SeatHandler> {
-    focus: HashMap<TouchSlot, TouchSlotState<D>>,
+    pub(crate) focus: HashMap<TouchSlot, TouchSlotState<D>>,
     pending_frame: Option<FrameMarker>,
     default_grab: Box<dyn Fn() -> Box<dyn TouchGrab<D>> + Send + 'static>,
-    grab: GrabStatus<dyn TouchGrab<D>>,
 }
 
 impl<D: SeatHandler> Drop for TouchInternal<D> {
@@ -107,9 +122,10 @@ impl<D: SeatHandler> Drop for TouchInternal<D> {
     }
 }
 
-struct TouchSlotState<D: SeatHandler> {
-    focus: Option<(<D as SeatHandler>::TouchFocus, Point<f64, Logical>)>,
+pub(crate) struct TouchSlotState<D: SeatHandler> {
+    pub(crate) focus: Option<(<D as SeatHandler>::TouchFocus, Point<f64, Logical>)>,
     frame_pending: Option<<D as SeatHandler>::TouchFocus>,
+    pub(crate) location: Point<f64, Logical>,
     pending: FrameMarker,
     current: Option<FrameMarker>,
 }
@@ -119,6 +135,7 @@ impl<D: SeatHandler> fmt::Debug for TouchSlotState<D> {
         f.debug_struct("TouchSlotState")
             .field("focus", &self.focus)
             .field("frame_pending", &self.frame_pending)
+            .field("location", &self.location)
             .field("pending", &self.pending)
             .field("current", &self.current)
             .finish()
@@ -130,7 +147,6 @@ impl<D: SeatHandler> fmt::Debug for TouchInternal<D> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("TouchInternal")
             .field("focus", &self.focus)
-            .field("grab", &self.grab)
             .finish()
     }
 }
@@ -144,8 +160,8 @@ pub struct DownEvent {
     pub location: Point<f64, Logical>,
     /// Serial of the event
     pub serial: Serial,
-    /// Timestamp of the event, with millisecond granularity
-    pub time: u32,
+    /// Timestamp of the event, with microsecond granularity
+    pub time: InputTime,
 }
 
 /// Pointer motion event
@@ -155,8 +171,8 @@ pub struct UpEvent {
     pub slot: TouchSlot,
     /// Serial of the event
     pub serial: Serial,
-    /// Timestamp of the event, with millisecond granularity
-    pub time: u32,
+    /// Timestamp of the event, with microsecond granularity
+    pub time: InputTime,
 }
 
 /// Pointer motion event
@@ -166,8 +182,8 @@ pub struct MotionEvent {
     pub slot: TouchSlot,
     /// Location of the touch in compositor space
     pub location: Point<f64, Logical>,
-    /// Timestamp of the event, with millisecond granularity
-    pub time: u32,
+    /// Timestamp of the event, with microsecond granularity
+    pub time: InputTime,
 }
 
 /// Pointer motion event
@@ -257,61 +273,109 @@ impl<D: SeatHandler + 'static> TouchHandle<D> {
         F: Fn() -> Box<dyn TouchGrab<D>> + Send + 'static,
     {
         TouchHandle {
-            inner: Arc::new(Mutex::new(TouchInternal::new(default_grab))),
-            #[cfg(feature = "wayland_frontend")]
-            known_instances: Arc::new(Mutex::new(Vec::new())),
-            span: info_span!("input_touch"),
+            arc: Arc::new(TouchRc {
+                inner: Mutex::new(TouchInternal::new(default_grab)),
+                grab: Mutex::new(None),
+                #[cfg(feature = "wayland_frontend")]
+                known_instances: Mutex::new(Vec::new()),
+                #[cfg(feature = "wayland_frontend")]
+                last_down: Mutex::new(HashMap::new()),
+                #[cfg(feature = "wayland_frontend")]
+                latest_down: Mutex::new(None),
+                span: info_span!("input_touch"),
+            }),
         }
     }
 
     /// Change the current grab on this touch to the provided grab
     ///
     /// Overwrites any current grab.
-    #[instrument(level = "debug", parent = &self.span, skip(self, data, grab))]
+    #[instrument(level = "debug", parent = &self.arc.span, skip(self, data, grab))]
     pub fn set_grab<G: TouchGrab<D> + 'static>(&self, data: &mut D, grab: G, serial: Serial) {
-        let seat = self.get_seat(data);
-        self.inner.lock().unwrap().set_grab(data, &seat, serial, grab);
+        let mut grab_lock = self.arc.grab.lock().unwrap();
+        if let Some(mut grab) = grab_lock.take() {
+            grab.handler.unset(data);
+        }
+        *grab_lock = Some(Grab {
+            serial,
+            handler: Box::new(grab),
+        });
     }
 
     /// Remove any current grab on this touch, resetting it to the default behavior
-    #[instrument(level = "debug", parent = &self.span, skip(self, data))]
+    #[instrument(level = "debug", parent = &self.arc.span, skip(self, data))]
     pub fn unset_grab(&self, data: &mut D) {
-        let seat = self.get_seat(data);
-        self.inner.lock().unwrap().unset_grab(data, &seat);
+        if let Some(mut grab) = self.arc.grab.lock().unwrap().take() {
+            grab.handler.unset(data);
+        }
     }
 
     /// Check if this touch is currently grabbed with this serial
     pub fn has_grab(&self, serial: Serial) -> bool {
-        let guard = self.inner.lock().unwrap();
-        match guard.grab {
-            GrabStatus::Active(s, _) => s == serial,
-            _ => false,
-        }
+        self.with_grab(|s, _| s == serial).unwrap_or(false)
+    }
+
+    /// Access the [`Serial`] of the last `wl_touch.down` event sent to a client.
+    ///
+    /// Touch has no enter event, so this is the equivalent of
+    /// [`PointerHandle::last_enter`](crate::input::pointer::PointerHandle::last_enter)
+    /// for validating serials, for example of xdg-activation tokens. It isn't cleared when the touch
+    /// point goes up, since clients usually act on a tap after it ended.
+    #[cfg(feature = "wayland_frontend")]
+    pub fn last_down(&self) -> Option<Serial> {
+        *self.arc.latest_down.lock().unwrap()
     }
 
     /// Check if this touch is currently being grabbed
     pub fn is_grabbed(&self) -> bool {
-        let guard = self.inner.lock().unwrap();
-        !matches!(guard.grab, GrabStatus::None)
+        self.arc.grab.lock().unwrap().is_some()
     }
 
     /// Returns the start data for the grab, if any.
     pub fn grab_start_data(&self) -> Option<GrabStartData<D>> {
-        let guard = self.inner.lock().unwrap();
-        match &guard.grab {
-            GrabStatus::Active(_, g) => Some(g.start_data().clone()),
-            _ => None,
-        }
+        self.with_grab(|_, g| g.start_data().clone())
     }
 
     /// Calls `f` with the active grab, if any.
     pub fn with_grab<T>(&self, f: impl FnOnce(Serial, &dyn TouchGrab<D>) -> T) -> Option<T> {
-        let guard = self.inner.lock().unwrap();
-        if let GrabStatus::Active(s, g) = &guard.grab {
-            Some(f(*s, &**g))
-        } else {
-            None
+        let grab = self.arc.grab.lock().unwrap();
+        grab.as_ref().map(|grab| f(grab.serial, &*grab.handler))
+    }
+
+    /// Run function on grab, with inner handle
+    fn run_grab_with_inner_handle<F>(&self, data: &mut D, f: F)
+    where
+        F: FnOnce(&mut D, &mut TouchInnerHandle<'_, D>, &mut dyn TouchGrab<D>),
+    {
+        let mut grab = self.arc.grab.lock().unwrap();
+
+        // If this grab is associated with a surface that is no longer alive, discard it
+        if let Some(Grab { serial: _, handler }) = &mut *grab
+            && let Some((focus, _)) = &handler.start_data().focus
+            && !focus.alive()
+        {
+            handler.unset(data);
+            *grab = None;
         }
+
+        let mut default_grab;
+        let handler = if let Some(Grab { serial: _, handler }) = &mut *grab {
+            &mut **handler
+        } else {
+            default_grab = Some((self.arc.inner.lock().unwrap().default_grab)());
+            &mut **default_grab.as_mut().unwrap()
+        };
+
+        let seat = self.get_seat(data);
+        let mut inner_handle = TouchInnerHandle {
+            inner: &self.arc.inner,
+            grab_op: GrabOp::Keep,
+            seat: &seat,
+        };
+
+        f(data, &mut inner_handle, handler);
+
+        inner_handle.grab_op.apply(&mut grab);
     }
 
     /// Notify that a new touch point appeared
@@ -328,18 +392,14 @@ impl<D: SeatHandler + 'static> TouchHandle<D> {
         focus: Option<(<D as SeatHandler>::TouchFocus, Point<f64, Logical>)>,
         event: &DownEvent,
     ) {
-        let mut inner = self.inner.lock().unwrap();
-        let seat = self.get_seat(data);
-        inner.with_grab(data, &seat, |data, handle, grab| {
+        self.run_grab_with_inner_handle(data, |data, handle, grab| {
             grab.down(data, handle, focus, event);
         });
     }
 
     /// Notify that a touch point disappeared
     pub fn up(&self, data: &mut D, event: &UpEvent) {
-        let mut inner = self.inner.lock().unwrap();
-        let seat = self.get_seat(data);
-        inner.with_grab(data, &seat, |data, handle, grab| {
+        self.run_grab_with_inner_handle(data, |data, handle, grab| {
             grab.up(data, handle, event);
         });
     }
@@ -362,9 +422,7 @@ impl<D: SeatHandler + 'static> TouchHandle<D> {
         focus: Option<(<D as SeatHandler>::TouchFocus, Point<f64, Logical>)>,
         event: &MotionEvent,
     ) {
-        let mut inner = self.inner.lock().unwrap();
-        let seat = self.get_seat(data);
-        inner.with_grab(data, &seat, |data, handle, grab| {
+        self.run_grab_with_inner_handle(data, |data, handle, grab| {
             grab.motion(data, handle, focus, event);
         });
     }
@@ -373,9 +431,7 @@ impl<D: SeatHandler + 'static> TouchHandle<D> {
     ///
     /// This needs to be called after one or move calls to [`TouchHandle::down`] or [`TouchHandle::motion`]
     pub fn frame(&self, data: &mut D) {
-        let mut inner = self.inner.lock().unwrap();
-        let seat = self.get_seat(data);
-        inner.with_grab(data, &seat, |data, handle, grab| {
+        self.run_grab_with_inner_handle(data, |data, handle, grab| {
             grab.frame(data, handle);
         });
     }
@@ -386,27 +442,21 @@ impl<D: SeatHandler + 'static> TouchHandle<D> {
     /// This will remove all current focus targets, and no further events will be sent
     /// until a new touch point appears.
     pub fn cancel(&self, data: &mut D) {
-        let mut inner = self.inner.lock().unwrap();
-        let seat = self.get_seat(data);
-        inner.with_grab(data, &seat, |data, handle, grab| {
+        self.run_grab_with_inner_handle(data, |data, handle, grab| {
             grab.cancel(data, handle);
         });
     }
 
     /// Notify that a touch point has changed its shape.
     pub fn shape(&self, data: &mut D, event: &ShapeEvent) {
-        let mut inner = self.inner.lock().unwrap();
-        let seat = self.get_seat(data);
-        inner.with_grab(data, &seat, |data, handle, grab| {
+        self.run_grab_with_inner_handle(data, |data, handle, grab| {
             grab.shape(data, handle, event);
         });
     }
 
     /// Notify that a touch point has changed its orientation.
     pub fn orientation(&self, data: &mut D, event: &OrientationEvent) {
-        let mut inner = self.inner.lock().unwrap();
-        let seat = self.get_seat(data);
-        inner.with_grab(data, &seat, |data, handle, grab| {
+        self.run_grab_with_inner_handle(data, |data, handle, grab| {
             grab.orientation(data, handle, event);
         });
     }
@@ -425,7 +475,8 @@ impl<D: SeatHandler + 'static> TouchHandle<D> {
 /// This inner handle is accessed from inside a pointer grab logic, and directly
 /// sends event to the client
 pub struct TouchInnerHandle<'a, D: SeatHandler> {
-    inner: &'a mut TouchInternal<D>,
+    inner: &'a Mutex<TouchInternal<D>>,
+    grab_op: GrabOp<dyn TouchGrab<D>>,
     seat: &'a Seat<D>,
 }
 
@@ -450,7 +501,7 @@ impl<D: SeatHandler + 'static> TouchInnerHandle<'_, D> {
         grab: G,
     ) {
         handler.unset(data);
-        self.inner.set_grab(data, self.seat, serial, grab);
+        self.grab_op = GrabOp::Set(serial, Box::new(grab));
     }
 
     /// Remove any current grab on this pointer, resetting it to the default behavior
@@ -459,7 +510,7 @@ impl<D: SeatHandler + 'static> TouchInnerHandle<'_, D> {
     /// is [`true`]
     pub fn unset_grab(&mut self, handler: &mut dyn TouchGrab<D>, data: &mut D) {
         handler.unset(data);
-        self.inner.unset_grab(data, self.seat);
+        self.grab_op = GrabOp::Unset;
     }
 
     /// Notify that a new touch point appeared
@@ -476,12 +527,12 @@ impl<D: SeatHandler + 'static> TouchInnerHandle<'_, D> {
         focus: Option<(<D as SeatHandler>::TouchFocus, Point<f64, Logical>)>,
         event: &DownEvent,
     ) {
-        self.inner.down(data, self.seat, focus, event)
+        self.inner.lock().unwrap().down(data, self.seat, focus, event)
     }
 
     /// Notify that a touch point disappeared
     pub fn up(&mut self, data: &mut D, event: &UpEvent) {
-        self.inner.up(data, self.seat, event)
+        self.inner.lock().unwrap().up(data, self.seat, event)
     }
 
     /// Notify that a touch point has changed coordinates.
@@ -502,24 +553,24 @@ impl<D: SeatHandler + 'static> TouchInnerHandle<'_, D> {
         focus: Option<(<D as SeatHandler>::TouchFocus, Point<f64, Logical>)>,
         event: &MotionEvent,
     ) {
-        self.inner.motion(data, self.seat, focus, event)
+        self.inner.lock().unwrap().motion(data, self.seat, focus, event)
     }
 
     /// Notify about the end of a set of events that logically belong together.
     ///
     /// This needs to be called after one or move calls to [`TouchHandle::down`] or [`TouchHandle::motion`]
     pub fn frame(&mut self, data: &mut D) {
-        self.inner.frame(data, self.seat)
+        self.inner.lock().unwrap().frame(data, self.seat)
     }
 
     /// Notify that a touch point has changed its shape.
     pub fn shape(&mut self, data: &mut D, event: &ShapeEvent) {
-        self.inner.shape(data, self.seat, event)
+        self.inner.lock().unwrap().shape(data, self.seat, event)
     }
 
     /// Notify that a touch point has changed its orientation.
     pub fn orientation(&mut self, data: &mut D, event: &OrientationEvent) {
-        self.inner.orientation(data, self.seat, event)
+        self.inner.lock().unwrap().orientation(data, self.seat, event)
     }
 
     /// Notify that the touch session has been cancelled.
@@ -528,7 +579,7 @@ impl<D: SeatHandler + 'static> TouchInnerHandle<'_, D> {
     /// This will remove all current focus targets, and no further events will be sent
     /// until a new touch point appears.
     pub fn cancel(&mut self, data: &mut D) {
-        self.inner.cancel(data, self.seat)
+        self.inner.lock().unwrap().cancel(data, self.seat)
     }
 }
 
@@ -541,28 +592,7 @@ impl<D: SeatHandler + 'static> TouchInternal<D> {
             focus: Default::default(),
             pending_frame: None,
             default_grab: Box::new(default_grab),
-            grab: GrabStatus::None,
         }
-    }
-
-    fn set_grab<G: TouchGrab<D> + 'static>(
-        &mut self,
-        data: &mut D,
-        _seat: &Seat<D>,
-        serial: Serial,
-        grab: G,
-    ) {
-        if let GrabStatus::Active(_, handler) = &mut self.grab {
-            handler.unset(data);
-        }
-        self.grab = GrabStatus::Active(serial, Box::new(grab));
-    }
-
-    fn unset_grab(&mut self, data: &mut D, _seat: &Seat<D>) {
-        if let GrabStatus::Active(_, handler) = &mut self.grab {
-            handler.unset(data);
-        }
-        self.grab = GrabStatus::None;
     }
 
     fn down(
@@ -578,11 +608,13 @@ impl<D: SeatHandler + 'static> TouchInternal<D> {
             .and_modify(|state| {
                 state.pending = marker;
                 state.frame_pending = None;
+                state.location = event.location;
                 state.focus.clone_from(&focus);
             })
             .or_insert_with(|| TouchSlotState {
                 focus,
                 frame_pending: None,
+                location: event.location,
                 pending: marker,
                 current: None,
             });
@@ -622,6 +654,7 @@ impl<D: SeatHandler + 'static> TouchInternal<D> {
             return;
         };
         state.pending = marker;
+        state.location = event.location;
         if let Some((focus, loc)) = state.focus.as_ref() {
             let mut new_event = event.clone();
             new_event.location -= *loc;
@@ -703,46 +736,6 @@ impl<D: SeatHandler + 'static> TouchInternal<D> {
         state.pending = marker;
         if let Some((focus, _)) = state.focus.as_ref() {
             focus.orientation(seat, data, event);
-        }
-    }
-
-    fn with_grab<F>(&mut self, data: &mut D, seat: &Seat<D>, f: F)
-    where
-        F: FnOnce(&mut D, &mut TouchInnerHandle<'_, D>, &mut dyn TouchGrab<D>),
-    {
-        let mut grab = std::mem::replace(&mut self.grab, GrabStatus::Borrowed);
-        match grab {
-            GrabStatus::Borrowed => panic!("Accessed a touch grab from within a touch grab access."),
-            GrabStatus::Active(_, ref mut handler) => {
-                // If this grab is associated with a surface that is no longer alive, discard it
-                if let Some((ref focus, _)) = handler.start_data().focus {
-                    if !focus.alive() {
-                        handler.unset(data);
-                        self.grab = GrabStatus::None;
-                        let mut default_grab = (self.default_grab)();
-                        f(
-                            data,
-                            &mut TouchInnerHandle { inner: self, seat },
-                            &mut *default_grab,
-                        );
-                        return;
-                    }
-                }
-                f(data, &mut TouchInnerHandle { inner: self, seat }, &mut **handler);
-            }
-            GrabStatus::None => {
-                let mut default_grab = (self.default_grab)();
-                f(
-                    data,
-                    &mut TouchInnerHandle { inner: self, seat },
-                    &mut *default_grab,
-                );
-            }
-        }
-
-        if let GrabStatus::Borrowed = self.grab {
-            // the grab has not been ended nor replaced, put it back in place
-            self.grab = grab;
         }
     }
 

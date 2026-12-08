@@ -6,7 +6,7 @@ use std::{
 
 use smithay::{
     backend::{
-        input::ButtonState,
+        input::{ButtonState, InputTime},
         renderer::{
             damage::OutputDamageTracker,
             element::AsRenderElements,
@@ -66,7 +66,7 @@ pub fn run(channel: Channel<WlcsEvent>) {
         })
         .unwrap();
 
-    let mut renderer = DummyRenderer::default();
+    let mut renderer = DummyRenderer;
     let mut framebuffer = DummyFramebuffer;
 
     let mode = Mode {
@@ -136,19 +136,19 @@ pub fn run(channel: Channel<WlcsEvent>) {
             );
 
             // draw the dnd icon if any
-            if let Some(icon) = state.dnd_icon.as_ref() {
-                if icon.surface.alive() {
-                    let dnd_icon_pos = (cursor_pos + icon.offset.to_f64())
-                        .to_physical(scale)
-                        .to_i32_round();
-                    elements.extend(AsRenderElements::<DummyRenderer>::render_elements(
-                        &smithay::desktop::space::SurfaceTree::from_surface(&icon.surface),
-                        &mut renderer,
-                        dnd_icon_pos,
-                        scale,
-                        1.0,
-                    ));
-                }
+            if let Some(icon) = state.dnd_icon.as_ref()
+                && icon.surface.alive()
+            {
+                let dnd_icon_pos = (cursor_pos + icon.offset.to_f64())
+                    .to_physical(scale)
+                    .to_i32_round();
+                elements.extend(AsRenderElements::<DummyRenderer>::render_elements(
+                    &smithay::desktop::space::SurfaceTree::from_surface(&icon.surface),
+                    &mut renderer,
+                    dnd_icon_pos,
+                    scale,
+                    1.0,
+                ));
             }
 
             let _ = render_output(
@@ -218,7 +218,7 @@ fn handle_event(event: WlcsEvent, state: &mut AnvilState<TestState>) {
         WlcsEvent::PointerMoveAbsolute { location, .. } => {
             let serial = SCOUNTER.next_serial();
             let under = state.surface_under(location);
-            let time = Duration::from(state.clock.now()).as_millis() as u32;
+            let time = InputTime::now();
             let ptr = state.pointer.clone();
             ptr.motion(
                 state,
@@ -235,8 +235,7 @@ fn handle_event(event: WlcsEvent, state: &mut AnvilState<TestState>) {
             let pointer_location = state.pointer.current_location() + delta;
             let serial = SCOUNTER.next_serial();
             let under = state.surface_under(pointer_location);
-            let time = Duration::from(state.clock.now()).as_millis() as u32;
-            let utime = Duration::from(state.clock.now()).as_micros() as u64;
+            let time = InputTime::now();
             let ptr = state.pointer.clone();
             ptr.motion(
                 state,
@@ -253,7 +252,7 @@ fn handle_event(event: WlcsEvent, state: &mut AnvilState<TestState>) {
                 &RelativeMotionEvent {
                     delta,
                     delta_unaccel: delta,
-                    utime,
+                    time,
                 },
             );
             ptr.frame(state);
@@ -275,7 +274,7 @@ fn handle_event(event: WlcsEvent, state: &mut AnvilState<TestState>) {
                     .unwrap()
                     .set_focus(state, under.map(Into::into), serial);
             }
-            let time = Duration::from(state.clock.now()).as_millis() as u32;
+            let time = InputTime::now();
             ptr.button(
                 state,
                 &ButtonEvent {
@@ -289,7 +288,7 @@ fn handle_event(event: WlcsEvent, state: &mut AnvilState<TestState>) {
         }
         WlcsEvent::PointerButtonUp { button_id, .. } => {
             let serial = SCOUNTER.next_serial();
-            let time = Duration::from(state.clock.now()).as_millis() as u32;
+            let time = InputTime::now();
             let ptr = state.seat.get_pointer().unwrap();
             ptr.button(
                 state,

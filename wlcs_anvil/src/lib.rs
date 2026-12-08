@@ -19,7 +19,7 @@ use smithay::{
 };
 
 use wayland_sys::{
-    client::{wl_display, wl_display_get_fd, wl_proxy, wl_proxy_get_id},
+    client::*,
     common::{wl_fixed_t, wl_fixed_to_double},
     ffi_dispatch,
 };
@@ -144,23 +144,23 @@ impl Wlcs for AnvilDisplayServerHandle {
     }
 
     fn create_client_socket(&self) -> std::io::Result<OwnedFd> {
-        if let Some((ref sender, _)) = self.server {
-            if let Ok((client_side, server_side)) = UnixStream::pair() {
-                if let Err(e) = sender.send(WlcsEvent::NewClient {
-                    stream: server_side,
-                    client_id: client_side.as_raw_fd(),
-                }) {
-                    return Err(Error::new(ErrorKind::ConnectionReset, e));
-                }
-                return Ok(client_side.into());
+        if let Some((ref sender, _)) = self.server
+            && let Ok((client_side, server_side)) = UnixStream::pair()
+        {
+            if let Err(e) = sender.send(WlcsEvent::NewClient {
+                stream: server_side,
+                client_id: client_side.as_raw_fd(),
+            }) {
+                return Err(Error::new(ErrorKind::ConnectionReset, e));
             }
+            return Ok(client_side.into());
         }
         Err(Error::from(ErrorKind::NotFound))
     }
 
     fn position_window_absolute(&self, display: *mut wl_display, surface: *mut wl_proxy, x: i32, y: i32) {
-        let client_id = unsafe { ffi_dispatch!(WAYLAND_CLIENT_HANDLE, wl_display_get_fd, display) };
-        let surface_id = unsafe { ffi_dispatch!(WAYLAND_CLIENT_HANDLE, wl_proxy_get_id, surface) };
+        let client_id = unsafe { ffi_dispatch!(wayland_client_handle(), wl_display_get_fd, display) };
+        let surface_id = unsafe { ffi_dispatch!(wayland_client_handle(), wl_proxy_get_id, surface) };
         if let Some((ref sender, _)) = self.server {
             let _ = sender.send(WlcsEvent::PositionWindow {
                 client_id,
@@ -171,9 +171,7 @@ impl Wlcs for AnvilDisplayServerHandle {
     }
 
     fn create_pointer(&mut self) -> Option<Self::Pointer> {
-        let Some(ref server) = self.server else {
-            return None;
-        };
+        let server = self.server.as_ref()?;
         Some(PointerHandle {
             device_id: DEVICE_ID.fetch_add(1, Ordering::Relaxed),
             sender: server.0.clone(),
@@ -181,9 +179,7 @@ impl Wlcs for AnvilDisplayServerHandle {
     }
 
     fn create_touch(&mut self) -> Option<Self::Touch> {
-        let Some(ref server) = self.server else {
-            return None;
-        };
+        let server = self.server.as_ref()?;
         Some(TouchHandle {
             device_id: DEVICE_ID.fetch_add(1, Ordering::Relaxed),
             sender: server.0.clone(),

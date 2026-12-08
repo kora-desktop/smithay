@@ -76,6 +76,7 @@
 //!
 //! # use smithay::wayland::compositor::{CompositorHandler, CompositorState, CompositorClientState};
 //! use smithay::input::{Seat, SeatState, SeatHandler, pointer::CursorImageStatus};
+//! # use smithay::wayland::pointer_constraints::PointerConstraintsHandler;
 //!
 //! # impl CompositorHandler for State {
 //! #     fn compositor_state(&mut self) -> &mut CompositorState { unimplemented!() }
@@ -99,6 +100,7 @@
 //!         // handle new images for the cursor ...
 //!     }
 //! }
+//! # impl PointerConstraintsHandler for State {}
 //!
 //! smithay::delegate_dispatch2!(State);
 //!
@@ -1611,6 +1613,8 @@ impl ToplevelSurface {
             // Need to check had_buffer_before in case the client attaches a null buffer for the
             // initial commit---we don't want to consider that as "got unmapped" and reset role.
             let got_unmapped = had_buffer_before && !has_buffer;
+
+            decoration::xdg_toplevel_pre_commit_hook(&states.cached_state, &mut role);
 
             if has_buffer {
                 let Some(last_acked) = role.last_acked.clone() else {
