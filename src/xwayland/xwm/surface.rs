@@ -1816,7 +1816,9 @@ impl X11Surface {
                 r.value32().map(|values| {
                     values
                         .collect::<Vec<_>>()
-                        .chunks_exact(4)
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
                         .flat_map(|rv| {
                             let phys = Rectangle::<i32, Physical>::new(
                                 (rv[0] as i32, rv[1] as i32).into(),
