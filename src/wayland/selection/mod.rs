@@ -52,6 +52,22 @@ pub trait SelectionHandler: Sized + SeatHandler {
     ) {
     }
 
+    /// As [`Self::send_selection`], naming the client that asked to read, when it is still
+    /// connected. A client can read through an offer it kept from when it had the focus, so
+    /// the reader is not always the focused client. Calls [`Self::send_selection`] by default.
+    fn send_selection_to(
+        &mut self,
+        reader: Option<&Client>,
+        ty: SelectionTarget,
+        mime_type: String,
+        fd: OwnedFd,
+        seat: Seat<Self>,
+        user_data: &Self::SelectionUserData,
+    ) {
+        let _ = reader;
+        self.send_selection(ty, mime_type, fd, seat, user_data)
+    }
+
     /// A data-control client's request to read or set a selection, to carry out now, keep
     /// or refuse: see [`crate::wayland::pending`]. Carried out at once by default.
     #[allow(unused_variables)]

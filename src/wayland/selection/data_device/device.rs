@@ -36,12 +36,19 @@ pub struct DataDeviceUserData {
     pub(crate) wl_seat: WlSeat,
 }
 
+/// Whether the press that began the implicit grab landed on a surface of the client asking
+/// through `device`. A serial alone does not say so: serials come from one counter, so any
+/// client can name the one of a press that landed on another client's surface.
+fn pressed_on<F: WaylandFocus>(press: Option<&F>, device: &WlDataDevice) -> bool {
+    press.is_some_and(|focus| focus.same_client_as(&device.id()))
+}
+
 impl<D> Dispatch2<WlDataDevice, D> for DataDeviceUserData
 where
     D: DataDeviceHandler,
     D: SeatHandler,
-    <D as SeatHandler>::PointerFocus: DndFocus<D>,
-    <D as SeatHandler>::TouchFocus: DndFocus<D>,
+    <D as SeatHandler>::PointerFocus: DndFocus<D> + WaylandFocus,
+    <D as SeatHandler>::TouchFocus: DndFocus<D> + WaylandFocus,
     <D as SeatHandler>::KeyboardFocus: WaylandFocus,
     D: 'static,
 {
@@ -79,6 +86,11 @@ where
                 let serial = Serial::from(serial);
                 if let Some(pointer) = seat.get_pointer() {
                     if pointer.has_grab(serial) {
+                        let press = pointer.grab_start_data().and_then(|start| start.focus);
+                        if !pressed_on(press.as_ref().map(|(focus, _)| focus), resource) {
+                            debug!(serial = ?serial, client = ?client, "denying drag from a client the press did not land on");
+                            return;
+                        }
                         if let Some(ref icon) = icon {
                             if compositor::give_role(icon, DND_ICON_ROLE).is_err() {
                                 resource.post_error(
@@ -112,6 +124,11 @@ where
                 }
                 if let Some(touch) = seat.get_touch() {
                     if touch.has_grab(serial) {
+                        let press = touch.grab_start_data().and_then(|start| start.focus);
+                        if !pressed_on(press.as_ref().map(|(focus, _)| focus), resource) {
+                            debug!(serial = ?serial, client = ?client, "denying drag from a client the touch did not land on");
+                            return;
+                        }
                         if let Some(ref icon) = icon {
                             if compositor::give_role(icon, DND_ICON_ROLE).is_err() {
                                 resource.post_error(
