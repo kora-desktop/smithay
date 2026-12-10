@@ -4,6 +4,14 @@
 
 ### Additions
 
+`SelectionHandler::send_selection_to` names the client reading a compositor-owned selection.
+It calls `send_selection` by default, so existing compositors keep working.
+
+`wl_data_device.start_drag` is now refused unless the press or touch that began the implicit grab
+landed on a surface of the requesting client. The serial alone does not prove that: serials come
+from one counter, so a client could start a drag on a press that landed on another client's window.
+The seat's `PointerFocus` and `TouchFocus` must implement `WaylandFocus` for the data device.
+
 `dnd::Source::accepted` tells a drag source whether the target under the pointer accepts its data.
 A `wl_data_source` now receives the `target` event: on every `wl_data_offer.accept`, on X11's
 `XdndStatus`, and with no type when the pointer leaves the target.

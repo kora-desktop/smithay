@@ -11,12 +11,12 @@ use wayland_protocols::wp::primary_selection::zv1::server::zwp_primary_selection
 use wayland_protocols_wlr::data_control::v1::server::zwlr_data_control_offer_v1::{
     self, ZwlrDataControlOfferV1,
 };
-use wayland_server::DisplayHandle;
 use wayland_server::backend::ObjectId;
 use wayland_server::backend::protocol::Message;
 use wayland_server::backend::{ClientId, Handle, ObjectData};
 use wayland_server::protocol::wl_data_offer;
 use wayland_server::protocol::wl_seat::WlSeat;
+use wayland_server::{Client, DisplayHandle};
 use wayland_server::{Resource, protocol::wl_data_offer::WlDataOffer};
 use wl_data_offer::Request as DataOfferRequest;
 use zwlr_data_control_offer_v1::Request as DataControlRequest;
@@ -121,8 +121,14 @@ struct OfferReplyData<U: Clone + Send + Sync + 'static> {
 }
 
 impl<U: Clone + Send + Sync + 'static> OfferReplyData<U> {
-    fn receive<D>(&self, handle: &mut D, mime_type: String, fd: OwnedFd, object_name: &str)
-    where
+    fn receive<D>(
+        &self,
+        handle: &mut D,
+        reader: Option<&Client>,
+        mime_type: String,
+        fd: OwnedFd,
+        object_name: &str,
+    ) where
         D: SelectionHandler<SelectionUserData = U> + 'static,
     {
         if !self.source.contains_mime_type(&mime_type) {
@@ -135,7 +141,7 @@ impl<U: Clone + Send + Sync + 'static> OfferReplyData<U> {
             }
             OfferReplySource::Compositor(source) => {
                 if let Some(seat) = Seat::<D>::from_resource(&self.seat) {
-                    handle.send_selection(source.ty, mime_type, fd, seat, &source.user_data);
+                    handle.send_selection_to(reader, source.ty, mime_type, fd, seat, &source.user_data);
                 }
             }
         }
@@ -204,17 +210,18 @@ where
             self.device_kind,
             DataDeviceKind::WlrDataControl | DataDeviceKind::ExtDataControl
         );
-        match dh.get_client(offer_id).ok().filter(|_| data_control) {
+        let reader = dh.get_client(offer_id).ok();
+        match reader.clone().filter(|_| data_control) {
             Some(client) => {
                 let offer = self.clone();
                 let pending = Pending::new(
                     Effect::Read,
-                    move |handle: &mut D| offer.receive(handle, mime_type, fd, object_name),
+                    move |handle: &mut D| offer.receive(handle, reader.as_ref(), mime_type, fd, object_name),
                     |_| {},
                 );
                 handle.data_control_request(&client, pending);
             }
-            None => self.receive(handle, mime_type, fd, object_name),
+            None => self.receive(handle, reader.as_ref(), mime_type, fd, object_name),
         }
 
         None
