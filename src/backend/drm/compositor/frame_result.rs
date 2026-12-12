@@ -297,7 +297,7 @@ where
         if let Some(cursor_element) = self.cursor_element.as_ref() {
             if !filter_ids.contains(cursor_element.id()) {
                 elements_to_render.push(*cursor_element);
-                opaque_regions.extend(cursor_element.opaque_regions(scale));
+                opaque_regions.extend(output_opaque_regions(*cursor_element, scale));
             }
         }
 
@@ -307,7 +307,7 @@ where
             .filter(|e| !filter_ids.contains(e.id()))
         {
             elements_to_render.push(element);
-            opaque_regions.extend(element.opaque_regions(scale));
+            opaque_regions.extend(output_opaque_regions(*element, scale));
         }
 
         let primary_dmabuf = match &self.primary_element {
@@ -323,7 +323,7 @@ where
             }
             PrimaryPlaneElement::Element(e) => {
                 elements_to_render.push(*e);
-                opaque_regions.extend(e.opaque_regions(scale));
+                opaque_regions.extend(output_opaque_regions(*e, scale));
                 None
             }
         };
@@ -452,5 +452,50 @@ impl<B: Buffer, F: Framebuffer> PrimarySwapchainElement<B, F> {
             ScanoutBuffer::Swapchain(slot) => slot,
             _ => unreachable!(),
         }
+    }
+}
+
+/// Elements give their opaque regions relative to their own geometry, as the damage
+/// tracker reads them; the frame is cleared in output space.
+fn output_opaque_regions<E: Element>(
+    element: &E,
+    scale: Scale<f64>,
+) -> impl Iterator<Item = Rectangle<i32, Physical>> {
+    let loc = element.geometry(scale).loc;
+    element.opaque_regions(scale).into_iter().map(move |mut region| {
+        region.loc += loc;
+        region
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::renderer::element::{Kind, solid::SolidColorRenderElement};
+
+    // A fullscreen surface scaled to fit, letterboxed on a 2560x1440 output and scanned
+    // out on the primary plane: a copy of the frame left the bar to its left unwritten.
+    #[test]
+    fn a_letterboxed_element_clears_the_bars_on_both_sides() {
+        let output = Rectangle::<i32, Physical>::from_size((2560, 1440).into());
+        let element = SolidColorRenderElement::new(
+            Id::new(),
+            Rectangle::new((128, 0).into(), (2304, 1440).into()),
+            CommitCounter::default(),
+            Color32F::BLACK,
+            Kind::Unspecified,
+        );
+        let mut cleared = Rectangle::subtract_rects_many_in_place(
+            vec![output],
+            output_opaque_regions(&element, Scale::from(1.0)),
+        );
+        cleared.sort_by_key(|rect| (rect.loc.x, rect.loc.y));
+        assert_eq!(
+            cleared,
+            vec![
+                Rectangle::new((0, 0).into(), (128, 1440).into()),
+                Rectangle::new((2432, 0).into(), (128, 1440).into()),
+            ]
+        );
     }
 }
