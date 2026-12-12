@@ -155,7 +155,10 @@ pub mod dialog;
 
 // handlers for the xdg_shell protocol
 pub(super) mod handlers;
-pub use handlers::{XdgPositionerUserData, XdgShellSurfaceUserData, XdgSurfaceUserData, XdgWmBaseUserData};
+pub use handlers::{
+    XdgPositionerUserData, XdgShellSurfaceUserData, XdgSurfaceUserData, XdgWmBaseUserData,
+    give_xdg_surface_role, release_xdg_surface_role,
+};
 
 /// The role of an XDG toplevel surface.
 pub const XDG_TOPLEVEL_ROLE: &str = "xdg_toplevel";
@@ -1160,6 +1163,13 @@ pub trait XdgShellHandler {
 
     /// A surface has acknowledged a configure serial.
     fn ack_configure(&mut self, surface: wl_surface::WlSurface, configure: Configure) {}
+
+    /// A surface whose role another protocol gave it with [`give_xdg_surface_role`] has
+    /// acknowledged `serial`. Answers whether the compositor sent that serial; a wrong one is a
+    /// protocol error.
+    fn ack_role_configure(&mut self, surface: wl_surface::WlSurface, serial: Serial) -> bool {
+        false
+    }
 
     /// A client requested a reposition, providing a new positioner for a popup.
     ///

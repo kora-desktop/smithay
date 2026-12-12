@@ -36,6 +36,43 @@ pub use toplevel::{get_parent, send_toplevel_configure};
 mod popup;
 pub use popup::{make_popup_handle, send_popup_configure};
 
+/// Marks a surface whose xdg_surface role another protocol defines.
+#[derive(Debug)]
+struct ExtensionRole;
+
+/// Gives `xdg_surface` a role that another protocol builds on xdg_surface, such as
+/// `xdg_pip_v1`'s, and answers its `wl_surface`. Its `set_window_geometry` then works as a
+/// toplevel's, and its `ack_configure` reaches [`XdgShellHandler::ack_role_configure`].
+///
+/// Errors when the surface already has a role.
+pub fn give_xdg_surface_role(
+    xdg_surface: &XdgSurface,
+    role: &'static str,
+) -> Result<wl_surface::WlSurface, compositor::AlreadyHasRole> {
+    let data = xdg_surface
+        .data::<XdgSurfaceUserData>()
+        .ok_or(compositor::AlreadyHasRole)?;
+    let surface = data.wl_surface.clone();
+    compositor::give_role(&surface, role)?;
+    data.has_active_role.store(true, Ordering::Release);
+    compositor::with_states(&surface, |states| {
+        states.data_map.insert_if_missing_threadsafe(|| ExtensionRole);
+    });
+    Ok(surface)
+}
+
+/// Lets `xdg_surface` be destroyed again, once the object of the role
+/// [`give_xdg_surface_role`] gave it is gone.
+pub fn release_xdg_surface_role(xdg_surface: &XdgSurface) {
+    if let Some(data) = xdg_surface.data::<XdgSurfaceUserData>() {
+        data.has_active_role.store(false, Ordering::Release);
+    }
+}
+
+fn has_extension_role(surface: &wl_surface::WlSurface) -> bool {
+    compositor::with_states(surface, |states| states.data_map.get::<ExtensionRole>().is_some())
+}
+
 /// User data of XdgSurface
 #[derive(Debug)]
 pub struct XdgSurfaceUserData {
@@ -244,7 +281,10 @@ where
                     return;
                 }
 
-                if role != Some(XDG_TOPLEVEL_ROLE) && role != Some(XDG_POPUP_ROLE) {
+                if role != Some(XDG_TOPLEVEL_ROLE)
+                    && role != Some(XDG_POPUP_ROLE)
+                    && !has_extension_role(surface)
+                {
                     self.wm_base.post_error(
                         xdg_wm_base::Error::Role,
                         "xdg_surface must have a role of xdg_toplevel or xdg_popup.",
@@ -276,6 +316,16 @@ where
                         xdg_surface::Error::NotConstructed,
                         "xdg_surface must have a role.",
                     );
+                    return;
+                }
+
+                if has_extension_role(surface) {
+                    if !XdgShellHandler::ack_role_configure(state, surface.clone(), serial) {
+                        self.wm_base.post_error(
+                            xdg_wm_base::Error::InvalidSurfaceState,
+                            format!("wrong configure serial: {}", <u32>::from(serial)),
+                        );
+                    }
                     return;
                 }
 
