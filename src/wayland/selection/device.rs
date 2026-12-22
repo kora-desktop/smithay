@@ -29,6 +29,13 @@ pub(crate) enum SelectionDevice {
     ExtDataControl(ExtDataControlDeviceV1),
 }
 
+impl DataDeviceKind {
+    /// Whether it follows the selections without the focus.
+    pub fn is_data_control(self) -> bool {
+        matches!(self, Self::WlrDataControl | Self::ExtDataControl)
+    }
+}
+
 impl SelectionDevice {
     pub fn offer(&self, offer: &SelectionOffer) {
         selection_dispatch!(self, offer; Self(device), SelectionOffer(offer) => device.data_offer(offer))
