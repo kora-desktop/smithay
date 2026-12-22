@@ -32,6 +32,25 @@ impl<U: Clone + Send + Sync + 'static> SeatData<U> {
         self.known_devices.push(device);
     }
 
+    /// Offer the current `ty` selection to `device`, just created, when its client already has
+    /// the focus. Otherwise it would hear of it only once the focus or the selection changes.
+    pub fn offer_to_new_device<D>(
+        &mut self,
+        dh: &DisplayHandle,
+        ty: SelectionTarget,
+        device: &SelectionDevice,
+    ) where
+        D: SelectionHandler<SelectionUserData = U> + 'static,
+    {
+        let selection = match ty {
+            SelectionTarget::Clipboard => &self.clipboard_selection,
+            SelectionTarget::Primary => &self.primary_selection,
+        };
+        if selection.is_some() {
+            self.send_selection::<D>(dh, ty, Some(device), false);
+        }
+    }
+
     /// Get the iterator over [`WlDataDevice`]. Mostly used for the drag and drop handling.
     pub fn known_data_devices(&self) -> impl Iterator<Item = &WlDataDevice> {
         self.known_devices.iter().filter_map(|device| match device {

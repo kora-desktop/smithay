@@ -320,7 +320,7 @@ mod handlers {
         input::{Seat, SeatHandler},
         wayland::{
             Dispatch2, GlobalData, GlobalDispatch2,
-            selection::{device::SelectionDevice, seat_data::SeatData},
+            selection::{SelectionTarget, device::SelectionDevice, seat_data::SeatData},
         },
     };
 
@@ -389,7 +389,9 @@ mod handlers {
                                 .get::<RefCell<SeatData<D::SelectionUserData>>>()
                                 .unwrap();
 
-                            seat_data.borrow_mut().add_device(device);
+                            let mut seat_data = seat_data.borrow_mut();
+                            seat_data.add_device(device.clone());
+                            seat_data.offer_to_new_device::<D>(dhandle, SelectionTarget::Primary, &device);
                         }
                         None => {
                             error!(
