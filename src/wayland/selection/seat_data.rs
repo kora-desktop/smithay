@@ -4,6 +4,7 @@ use wayland_server::{Client, DisplayHandle, Resource};
 
 use super::device::SelectionDevice;
 use super::offer::{OfferReplySource, SelectionOffer};
+use super::source::SelectionSourceProvider;
 use super::{SelectionHandler, SelectionTarget};
 
 /// Seat data used to handle regular selection operations.
@@ -30,6 +31,49 @@ impl<U: Clone + Send + Sync + 'static> SeatData<U> {
     /// Register a new [SelectionDevice] into [SeatData].
     pub fn add_device(&mut self, device: SelectionDevice) {
         self.known_devices.push(device);
+    }
+
+    /// Offer the current `ty` selection to `device`, just created, when its client already has
+    /// the focus. Otherwise it would hear of it only once the focus or the selection changes.
+    pub fn offer_to_new_device<D>(
+        &mut self,
+        dh: &DisplayHandle,
+        ty: SelectionTarget,
+        device: &SelectionDevice,
+    ) where
+        D: SelectionHandler<SelectionUserData = U> + 'static,
+    {
+        let selection = match ty {
+            SelectionTarget::Clipboard => &self.clipboard_selection,
+            SelectionTarget::Primary => &self.primary_selection,
+        };
+        if selection.is_some() {
+            self.send_selection::<D>(dh, ty, Some(device), false);
+        }
+    }
+
+    /// The selection to read instead of `source`, when it is no longer the `ty` selection: a
+    /// replaced source is cancelled, and its client answers no more reads. `None` when `source`
+    /// is current, and for a `reader` that is not told of the current selection: one without
+    /// the focus, unless it reads through `data_control`.
+    pub fn replacement(
+        &self,
+        ty: SelectionTarget,
+        source: &SelectionSourceProvider,
+        reader: Option<&Client>,
+        data_control: bool,
+    ) -> Option<OfferReplySource<U>> {
+        let (current, focus) = match ty {
+            SelectionTarget::Clipboard => (&self.clipboard_selection, &self.clipboard_selection_focus),
+            SelectionTarget::Primary => (&self.primary_selection, &self.primary_selection_focus),
+        };
+        if !data_control && (reader.is_none() || reader != focus.as_ref()) {
+            return None;
+        }
+        match current {
+            Some(OfferReplySource::Client(current)) if current == source => None,
+            current => current.clone(),
+        }
     }
 
     /// Get the iterator over [`WlDataDevice`]. Mostly used for the drag and drop handling.
@@ -197,7 +241,7 @@ impl<U: Clone + Send + Sync + 'static> SeatData<U> {
                         None => continue,
                     };
 
-                    let offer = SelectionOffer::new::<D>(dh, device, client_id, selection.clone());
+                    let offer = SelectionOffer::new::<D>(dh, device, client_id, ty, selection.clone());
 
                     device.offer(&offer);
 

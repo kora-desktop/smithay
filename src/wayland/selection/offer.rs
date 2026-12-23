@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::os::unix::io::OwnedFd;
 use std::sync::Arc;
 
@@ -25,10 +26,11 @@ use zwp_primary_selection_offer_v1::Request as PrimaryRequest;
 use crate::input::Seat;
 use crate::wayland::pending::{Effect, Pending};
 
-use super::SelectionHandler;
 use super::device::{DataDeviceKind, SelectionDevice};
 use super::private::selection_dispatch;
+use super::seat_data::SeatData;
 use super::source::{CompositorSelectionProvider, SelectionSourceProvider};
+use super::{SelectionHandler, SelectionTarget};
 
 #[derive(Debug, Clone)]
 pub enum OfferReplySource<U: Clone + Send + Sync + 'static> {
@@ -70,6 +72,7 @@ impl SelectionOffer {
         dh: &DisplayHandle,
         device: &SelectionDevice,
         client_id: ClientId,
+        ty: SelectionTarget,
         data: OfferReplySource<D::SelectionUserData>,
     ) -> Self
     where
@@ -81,6 +84,7 @@ impl SelectionOffer {
         let device_kind = device.device_kind();
         let data = Arc::new(OfferReplyData {
             device_kind,
+            ty,
             seat: device.seat(),
             source: data,
         });
@@ -116,6 +120,7 @@ impl SelectionOffer {
 
 struct OfferReplyData<U: Clone + Send + Sync + 'static> {
     device_kind: DataDeviceKind,
+    ty: SelectionTarget,
     source: OfferReplySource<U>,
     seat: WlSeat,
 }
@@ -135,12 +140,25 @@ impl<U: Clone + Send + Sync + 'static> OfferReplyData<U> {
             debug!("Denying a {object_name}.receive with invalid mime type");
             return;
         }
-        match &self.source {
+        let seat = Seat::<D>::from_resource(&self.seat);
+        // The selection can be replaced while the client's read is on its way.
+        let replacement = match (&self.source, &seat) {
+            (OfferReplySource::Client(source), Some(seat)) => seat
+                .user_data()
+                .get::<RefCell<SeatData<U>>>()
+                .and_then(|data| {
+                    data.borrow()
+                        .replacement(self.ty, source, reader, self.device_kind.is_data_control())
+                })
+                .filter(|current| current.contains_mime_type(&mime_type)),
+            _ => None,
+        };
+        match replacement.as_ref().unwrap_or(&self.source) {
             OfferReplySource::Client(source) => {
                 source.send(mime_type, fd);
             }
             OfferReplySource::Compositor(source) => {
-                if let Some(seat) = Seat::<D>::from_resource(&self.seat) {
+                if let Some(seat) = seat {
                     handle.send_selection_to(reader, source.ty, mime_type, fd, seat, &source.user_data);
                 }
             }
@@ -206,10 +224,7 @@ where
 
         // Data control reads the selection whenever it likes: the compositor may keep or
         // refuse that. Dropping a refused read's fd ends it with end of file.
-        let data_control = matches!(
-            self.device_kind,
-            DataDeviceKind::WlrDataControl | DataDeviceKind::ExtDataControl
-        );
+        let data_control = self.device_kind.is_data_control();
         let reader = dh.get_client(offer_id).ok();
         match reader.clone().filter(|_| data_control) {
             Some(client) => {

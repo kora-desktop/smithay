@@ -1260,7 +1260,33 @@ impl<D: SeatHandler + 'static> KeyboardHandle<D> {
         time: InputTime,
         mods_changed: bool,
     ) {
-        self.forward(data, keycode, state, serial, time, mods_changed, false);
+        self.forward(
+            data,
+            keycode,
+            state,
+            serial,
+            time,
+            mods_changed.then_some(None),
+            false,
+        );
+    }
+
+    /// Forward a key event, followed by `modifiers` as the state after it, rather than the current one.
+    ///
+    /// For a key withheld with [`KeyboardHandle::input_intercept`] and forwarded later, when the
+    /// modifiers may have changed since. The key is sent first, so the client resolves it against the
+    /// modifiers it was sent before: send those with [`KeyboardTarget::modifiers`] when they differ.
+    /// This doesn't update the xkb state.
+    pub fn input_forward_with_modifiers(
+        &self,
+        data: &mut D,
+        keycode: Keycode,
+        state: KeyState,
+        serial: Serial,
+        time: InputTime,
+        modifiers: Option<ModifiersState>,
+    ) {
+        self.forward(data, keycode, state, serial, time, modifiers.map(Some), false);
     }
 
     /// Forward a key event to the focused client, bypassing the active grab, if any.
@@ -1284,9 +1310,18 @@ impl<D: SeatHandler + 'static> KeyboardHandle<D> {
         time: InputTime,
         mods_changed: bool,
     ) {
-        self.forward(data, keycode, state, serial, time, mods_changed, true);
+        self.forward(
+            data,
+            keycode,
+            state,
+            serial,
+            time,
+            mods_changed.then_some(None),
+            true,
+        );
     }
 
+    /// `modifiers`: `None` sends none, `Some(None)` the current ones.
     #[allow(clippy::too_many_arguments)]
     fn forward(
         &self,
@@ -1295,7 +1330,7 @@ impl<D: SeatHandler + 'static> KeyboardHandle<D> {
         state: KeyState,
         serial: Serial,
         time: InputTime,
-        mods_changed: bool,
+        modifiers: Option<Option<ModifiersState>>,
         bypass_grab: bool,
     ) {
         self.run_grab_with_inner_handle(data, |data, handle, grab| {
@@ -1316,7 +1351,7 @@ impl<D: SeatHandler + 'static> KeyboardHandle<D> {
             // resolves the following key event against them, so they must precede the key (handled
             // in `KeyboardInnerHandle::input`).
             let mods = inner.mods_state;
-            let modifiers = mods_changed.then_some(mods);
+            let modifiers = modifiers.map(|given| given.unwrap_or(mods));
             drop(inner);
             if bypass_grab {
                 DefaultGrab.input(data, handle, keycode, state, modifiers, serial, time);

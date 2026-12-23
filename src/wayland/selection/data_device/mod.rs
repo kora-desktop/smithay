@@ -772,7 +772,7 @@ mod handlers {
 
     use crate::{
         input::Seat,
-        wayland::selection::{device::SelectionDevice, seat_data::SeatData},
+        wayland::selection::{SelectionTarget, device::SelectionDevice, seat_data::SeatData},
         wayland::{Dispatch2, GlobalData, GlobalDispatch2},
     };
 
@@ -833,7 +833,9 @@ mod handlers {
                                 .user_data()
                                 .get::<RefCell<SeatData<D::SelectionUserData>>>()
                                 .unwrap();
-                            seat_data.borrow_mut().add_device(device);
+                            let mut seat_data = seat_data.borrow_mut();
+                            seat_data.add_device(device.clone());
+                            seat_data.offer_to_new_device::<D>(dhandle, SelectionTarget::Clipboard, &device);
                         }
                         None => {
                             error!(client = ?client, data_device = ?id, "Unmanaged seat given to a data device.");
