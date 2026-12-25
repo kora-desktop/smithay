@@ -59,6 +59,8 @@ pub enum PopupUngrabStrategy {
 #[derive(Debug, Default)]
 struct PopupGrabInternal {
     serial: Option<Serial>,
+    /// How many grabs there were, which tells an old one from the current one
+    count: usize,
     active_grabs: Vec<PopupKind>,
     dismissed_grabs: Vec<PopupKind>,
 }
@@ -149,8 +151,13 @@ impl PopupGrabInner {
         }
 
         guard.append_grab(popup);
+        guard.count += 1;
 
         Ok(guard.serial.replace(serial))
+    }
+
+    fn count(&self) -> usize {
+        self.internal.lock().unwrap().count
     }
 
     fn ungrab(&self, root: &WlSurface, strategy: PopupUngrabStrategy) -> Option<WlSurface> {
@@ -231,6 +238,7 @@ where
     root: <D as SeatHandler>::KeyboardFocus,
     serial: Serial,
     previous_serial: Option<Serial>,
+    count: usize,
     toplevel_grab: PopupGrabInner,
     keyboard_handle: Option<KeyboardHandle<D>>,
     keyboard_grab_start_data: KeyboardGrabStartData<D>,
@@ -266,6 +274,7 @@ where
             root: self.root.clone(),
             serial: self.serial,
             previous_serial: self.previous_serial,
+            count: self.count,
             toplevel_grab: self.toplevel_grab.clone(),
             keyboard_handle: self.keyboard_handle.clone(),
             keyboard_grab_start_data: self.keyboard_grab_start_data.clone(),
@@ -291,6 +300,7 @@ where
             root: root.clone(),
             serial,
             previous_serial,
+            count: toplevel_popups.count(),
             toplevel_grab: toplevel_popups,
             keyboard_handle,
             keyboard_grab_start_data: KeyboardGrabStartData {
@@ -378,6 +388,11 @@ where
     }
 
     fn unset_keyboard_grab(&self, data: &mut D, serial: Serial) {
+        // The keyboard is with a newer popup, whose grab may have the same serial
+        if self.count != self.toplevel_grab.count() {
+            return;
+        }
+
         if let Some(keyboard) = self.keyboard_handle.as_ref() {
             if keyboard.is_grabbed()
                 && (keyboard.has_grab(self.serial)
