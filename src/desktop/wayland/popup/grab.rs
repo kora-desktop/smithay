@@ -14,10 +14,10 @@ use crate::{
             ModifiersState,
         },
         pointer::{
-            AxisFrame, ButtonEvent, GestureHoldBeginEvent, GestureHoldEndEvent, GesturePinchBeginEvent,
-            GesturePinchEndEvent, GesturePinchUpdateEvent, GestureSwipeBeginEvent, GestureSwipeEndEvent,
-            GestureSwipeUpdateEvent, GrabStartData as PointerGrabStartData, MotionEvent, PointerGrab,
-            PointerInnerHandle, RelativeMotionEvent,
+            AxisFrame, ButtonEvent, DefaultGrab, GestureHoldBeginEvent, GestureHoldEndEvent,
+            GesturePinchBeginEvent, GesturePinchEndEvent, GesturePinchUpdateEvent, GestureSwipeBeginEvent,
+            GestureSwipeEndEvent, GestureSwipeUpdateEvent, GrabStartData as PointerGrabStartData,
+            MotionEvent, PointerGrab, PointerInnerHandle, RelativeMotionEvent,
         },
     },
     utils::{DeadResource, IsAlive, Logical, Point, SERIAL_COUNTER, Serial},
@@ -609,7 +609,8 @@ where
 
         if self.popup_grab.has_ended() {
             handle.unset_grab(self, data, serial, time, true);
-            handle.button(data, event);
+            // The press holds what it lands on, as it does with no popup open
+            DefaultGrab.button(data, handle, event);
             return;
         }
 
@@ -627,7 +628,7 @@ where
         {
             let _ = self.popup_grab.ungrab(PopupUngrabStrategy::All);
             handle.unset_grab(self, data, serial, time, true);
-            handle.button(data, event);
+            DefaultGrab.button(data, handle, event);
             return;
         }
 
