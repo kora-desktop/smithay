@@ -5,6 +5,7 @@ use wayland_server::{
     Client, DataInit, DisplayHandle, Resource,
     protocol::{
         wl_data_device::{self, WlDataDevice},
+        wl_data_source::WlDataSource,
         wl_seat::WlSeat,
     },
 };
@@ -34,6 +35,13 @@ pub const DND_ICON_ROLE: &str = "dnd_icon";
 #[derive(Debug)]
 pub struct DataDeviceUserData {
     pub(crate) wl_seat: WlSeat,
+}
+
+/// Tells the client that its drag did not begin. It would otherwise wait for the end of it.
+fn refuse_drag(source: Option<WlDataSource>) {
+    if let Some(source) = source {
+        source.cancelled();
+    }
 }
 
 /// Whether the press that began the implicit grab landed on a surface of the client asking
@@ -89,6 +97,7 @@ where
                         let press = pointer.grab_start_data().and_then(|start| start.focus);
                         if !pressed_on(press.as_ref().map(|(focus, _)| focus), resource) {
                             debug!(serial = ?serial, client = ?client, "denying drag from a client the press did not land on");
+                            refuse_drag(source);
                             return;
                         }
                         if let Some(ref icon) = icon {
@@ -127,6 +136,7 @@ where
                         let press = touch.grab_start_data().and_then(|start| start.focus);
                         if !pressed_on(press.as_ref().map(|(focus, _)| focus), resource) {
                             debug!(serial = ?serial, client = ?client, "denying drag from a client the touch did not land on");
+                            refuse_drag(source);
                             return;
                         }
                         if let Some(ref icon) = icon {
@@ -160,6 +170,7 @@ where
                     }
                 }
                 debug!(serial = ?serial, client = ?client, "denying drag from client without implicit grab");
+                refuse_drag(source);
             }
             wl_data_device::Request::SetSelection { source, .. } => {
                 let seat_data = match seat.get_keyboard() {

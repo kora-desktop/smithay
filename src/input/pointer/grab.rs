@@ -207,7 +207,7 @@ impl<D: SeatHandler + 'static> Clone for GrabStartData<D> {
 }
 
 // The default grab, the behavior when no particular grab is in progress
-pub(super) struct DefaultGrab;
+pub(crate) struct DefaultGrab;
 
 impl<D: SeatHandler + 'static> PointerGrab<D> for DefaultGrab {
     fn motion(
